@@ -1,0 +1,20 @@
+services:
+  app:
+    build:
+      context: ../../
+      dockerfile: deploy/docker/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - CONFIG_PATH=/app/configs/config.docker.yaml
+    volumes:
+      - ./../../configs:/app/configs:ro
+      - ./../../logs:/app/logs
+    restart: unless-stopped
+    networks:
+      - dev-network
+
+networks:
+  dev-network:
+    external: true
+    name: dev-network

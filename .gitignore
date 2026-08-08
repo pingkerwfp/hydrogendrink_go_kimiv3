@@ -1,0 +1,11 @@
+/bin/
+/logs/
+*.log
+.idea/
+.vscode/
+*.iml
+.DS_Store
+.env
+configs/config.local.yaml
+dist/
+node_modules/
