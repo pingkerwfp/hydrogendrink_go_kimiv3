@@ -15,6 +15,8 @@ type Admin struct {
 	LastLogin *time.Time
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	// RoleCodes 角色编码列表(纯传输字段, 不落库): 列表页区分店长/店员/待审核用
+	RoleCodes []string
 }
 
 // 管理员状态枚举。
@@ -33,6 +35,13 @@ type Role struct {
 
 // RoleSuperAdmin 超管角色编码(内置, 禁止编辑与删除)。
 const RoleSuperAdmin = "super_admin"
+
+// 内置角色编码(种子数据, code 不可改)。
+const (
+	RolePlatformOps = "platform_ops" // 平台运营: 业务全菜单, 无系统管理
+	RoleStoreAdmin  = "store_admin"  // 店长(门店管理员): 业务菜单 + 本店员工管理
+	RoleStoreStaff  = "store_staff"  // 店员: 仅业务菜单, 无员工管理
+)
 
 // 角色数据范围枚举(权限控制中用于过滤可见数据)。
 const (
@@ -80,6 +89,13 @@ const (
 	PermStatsMenu   uint64 = 1000007000000 // 统计报表
 	PermAdminMenu   uint64 = 1000008000000 // 管理员管理
 
+	// 子菜单位权限编码(第4级, 用于需要比菜单位更细粒度的接口校验)。
+	// 典型场景: 店长角色仅拥有"门店员工"子菜单, 若门店接口按菜单位(1000005000000)校验,
+	// 店长会被误判为可管理门店, 故门店相关接口按子菜单位校验。
+	PermStoreListSubMenu     uint64 = 1000005001000 // 门店管理→门店列表
+	PermStoreMaintainSubMenu uint64 = 1000005002000 // 门店管理→门店维护
+	PermStoreEmployeeSubMenu uint64 = 1000005003000 // 门店管理→门店员工
+
 	// 按钮级权限编码(第5级, 与前端按钮码对齐)。
 	// 注意: 服务端 RequirePerm 按菜单位校验(MenuCode 归一后比对),
 	// 按钮位编码仅用于前端按钮显隐与编码对齐, 接口校验请用对应的 Perm*Menu。
@@ -88,6 +104,9 @@ const (
 
 // MenuCode 提取权限编码的菜单位编码(保留前3级: 域+预留+菜单, 子菜单位与按钮位清零)。
 func MenuCode(code uint64) uint64 { return code / 1000000 * 1000000 }
+
+// SubMenuCode 提取权限编码的子菜单位编码(保留前4级: 域+预留+菜单+子菜单, 按钮位清零)。
+func SubMenuCode(code uint64) uint64 { return code / 1000 * 1000 }
 
 // IsMenuLevel 判断权限编码是否位于第3级菜单位(域=1预留=0菜单>0)。
 func IsMenuLevel(code uint64) bool {

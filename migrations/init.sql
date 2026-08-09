@@ -279,7 +279,8 @@ VALUES ('admin','$2a$10$EpwwNwDGQE4Bx03cSiPaWu0UyFdskwP9ypy6yXCeaR.i5oVR9xoUm','
 INSERT INTO `sys_role` (`code`,`name`,`data_scope`) VALUES
 ('super_admin','超级管理员',1),
 ('platform_ops','平台运营',1),
-('store_admin','门店管理员',2);
+('store_admin','门店管理员',2),
+('store_staff','门店店员',2);
 
 -- 权限(数字编码: 5级各3位共15位, 域+预留+菜单+子菜单+按钮; 服务端仅校验第3级菜单位, 按钮位仅前端显隐)
 -- 层级: level 1域 2预留 3菜单 4子菜单 5按钮; parent_id 指向上级权限 id
@@ -312,6 +313,7 @@ INSERT INTO `sys_permission` (`id`,`parent_id`,`code`,`name`,`type`,`level`,`pat
 -- 门店管理
 (16, 6, 1000005001000, '门店列表', 1, 4, '/admin/stores'),
 (17, 6, 1000005002000, '门店维护', 1, 4, '/admin/stores/maintain'),
+(54, 6, 1000005003000, '门店员工', 1, 4, '/store/employees'),
 -- 商品管理
 (18, 7, 1000006001000, '商品列表', 1, 4, '/admin/products'),
 (19, 7, 1000006002000, '商品维护', 1, 4, '/admin/products/maintain'),
@@ -345,6 +347,13 @@ INSERT INTO `sys_permission` (`id`,`parent_id`,`code`,`name`,`type`,`level`,`pat
 (36,17, 1000005002001, '门店创建', 3, 5, ''),
 (37,17, 1000005002002, '门店编辑', 3, 5, ''),
 (38,17, 1000005002003, '门店删除', 3, 5, ''),
+-- 门店管理 → 门店员工
+(55,54, 1000005003001, '门店员工列表',     3, 5, ''),
+(56,54, 1000005003002, '门店员工新增',     3, 5, ''),
+(57,54, 1000005003003, '门店员工编辑',     3, 5, ''),
+(58,54, 1000005003004, '门店员工启停',     3, 5, ''),
+(59,54, 1000005003005, '门店员工重置密码', 3, 5, ''),
+(60,54, 1000005003006, '门店员工删除',     3, 5, ''),
 -- 商品管理 → 商品列表
 (39,18, 1000006001001, '商品列表', 3, 5, ''),
 -- 商品管理 → 商品维护
@@ -378,10 +387,18 @@ SELECT 1, id FROM `sys_permission`;
 INSERT INTO `sys_role_permission` (`role_id`,`permission_id`)
 SELECT 2, id FROM `sys_permission` WHERE `code` < 1000008000000;
 
--- 门店管理员角色绑定权限(本店业务全菜单: 会员/设备/订单/退款/商品/统计;
--- 不含系统管理 1000008000000+ 与门店管理 1000005000000~1000005999999)
+-- 店长角色(store_admin, id=3)绑定权限: 本店业务全菜单 + 门店员工子菜单(管本店店员/审核申请)
+-- 业务菜单: 会员/设备/订单/退款/商品/统计(<1000008000000 且排除门店管理 1000005000000~1000005999999)
+-- 另加: 门店员工子菜单 1000005003000~1000005003999(含其下按钮)
 INSERT INTO `sys_role_permission` (`role_id`,`permission_id`)
 SELECT 3, id FROM `sys_permission`
+WHERE `code` < 1000008000000
+  AND ((`code` < 1000005000000 OR `code` >= 1000006000000)
+       OR (`code` >= 1000005003000 AND `code` < 1000005004000));
+
+-- 店员角色(store_staff, id=4)绑定权限: 仅本店业务菜单(无门店管理, 无系统管理, 无员工管理)
+INSERT INTO `sys_role_permission` (`role_id`,`permission_id`)
+SELECT 4, id FROM `sys_permission`
 WHERE `code` < 1000008000000
   AND (`code` < 1000005000000 OR `code` >= 1000006000000);
 

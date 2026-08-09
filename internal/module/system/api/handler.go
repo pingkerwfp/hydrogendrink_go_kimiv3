@@ -51,20 +51,21 @@ func (h *Handler) Login(c *gin.Context) {
 }
 
 type registerReq struct {
-	Username string `json:"username" binding:"required"`
-	Password string `json:"password" binding:"required"`
-	Mobile   string `json:"mobile" binding:"required"`
-	Code     string `json:"code" binding:"required"`
+	Username string  `json:"username" binding:"required"`
+	Password string  `json:"password" binding:"required"`
+	Mobile   string  `json:"mobile" binding:"required"`
+	Code     string  `json:"code" binding:"required"`
+	StoreID  *uint64 `json:"store_id"` // 可选: 申请加入的门店(选了由店长审核, 不选由平台分配)
 }
 
-// Register 管理员自助注册(默认绑定平台运营角色, 需手机号+验证码), 无需登录态。
+// Register 管理员自助注册(默认禁用+不分配角色=待审核, 需手机号+验证码, 可选申请门店), 无需登录态。
 func (h *Handler) Register(c *gin.Context) {
 	var req registerReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Fail(c, errcode.ErrParam)
 		return
 	}
-	if err := h.svc.Register(c.Request.Context(), req.Username, req.Password, req.Mobile, req.Code); err != nil {
+	if err := h.svc.Register(c.Request.Context(), req.Username, req.Password, req.Mobile, req.Code, req.StoreID); err != nil {
 		if ec, ok := err.(errcode.ErrCode); ok {
 			response.Fail(c, ec)
 			return
@@ -73,6 +74,16 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 	response.OK(c, nil)
+}
+
+// StoreOptions 注册页门店下拉(营业中门店 id+name), 无需登录态。
+func (h *Handler) StoreOptions(c *gin.Context) {
+	list, err := h.svc.ListOpenStores(c.Request.Context())
+	if err != nil {
+		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
+		return
+	}
+	response.OK(c, list)
 }
 
 type sendCodeReq struct {
@@ -223,18 +234,20 @@ func (h *Handler) RecordOp(c *gin.Context, module, action, target, before, after
 	})
 }
 
-// adminItem 管理员列表项(不返回密码哈希)
+// adminItem 管理员列表项(不返回密码哈希; role_codes 供前端区分店长/店员/待审核)
 type adminItem struct {
 	ID        uint64     `json:"id"`
 	Username  string     `json:"username"`
 	RealName  string     `json:"real_name"`
+	Mobile    string     `json:"mobile"`
 	StoreID   *uint64    `json:"store_id"`
 	Status    int8       `json:"status"`
+	RoleCodes []string   `json:"role_codes"`
 	LastLogin *time.Time `json:"last_login"`
 	CreatedAt time.Time  `json:"created_at"`
 }
 
-// AdminList 管理员分页列表(支持用户名/姓名模糊搜索)
+// AdminList 管理员分页列表(支持用户名/姓名模糊搜索; type/store_id/status 可选过滤)
 func (h *Handler) AdminList(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
@@ -245,7 +258,22 @@ func (h *Handler) AdminList(c *gin.Context) {
 		size = 20
 	}
 	keyword := c.Query("keyword")
-	total, list, err := h.svc.ListAdmins(c.Request.Context(), keyword, page, size)
+	adminType := c.DefaultQuery("type", "")
+	// 可选过滤: store_id 按门店筛选; status 按启用状态筛选(门店员工页用于查待审核账号)
+	var storeID *uint64
+	if s := c.Query("store_id"); s != "" {
+		if id, err := strconv.ParseUint(s, 10, 64); err == nil {
+			storeID = &id
+		}
+	}
+	var status *int8
+	if s := c.Query("status"); s != "" {
+		if v, err := strconv.Atoi(s); err == nil {
+			st := int8(v)
+			status = &st
+		}
+	}
+	total, list, err := h.svc.ListAdmins(c.Request.Context(), middleware.UID(c), keyword, adminType, storeID, status, page, size)
 	if err != nil {
 		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
 		return
@@ -253,8 +281,8 @@ func (h *Handler) AdminList(c *gin.Context) {
 	items := make([]adminItem, 0, len(list))
 	for _, a := range list {
 		items = append(items, adminItem{
-			ID: a.ID, Username: a.Username, RealName: a.RealName,
-			StoreID: a.StoreID, Status: a.Status, LastLogin: a.LastLogin,
+			ID: a.ID, Username: a.Username, RealName: a.RealName, Mobile: a.Mobile,
+			StoreID: a.StoreID, Status: a.Status, RoleCodes: a.RoleCodes, LastLogin: a.LastLogin,
 			CreatedAt: a.CreatedAt,
 		})
 	}
@@ -276,7 +304,7 @@ func (h *Handler) AdminCreate(c *gin.Context) {
 		response.Fail(c, errcode.ErrParam)
 		return
 	}
-	err := h.svc.CreateAdmin(c.Request.Context(), req.Username, req.Password, req.RealName, req.StoreID, req.RoleIDs)
+	err := h.svc.CreateAdmin(c.Request.Context(), middleware.UID(c), req.Username, req.Password, req.RealName, req.StoreID, req.RoleIDs)
 	if err != nil {
 		if ec, ok := err.(errcode.ErrCode); ok {
 			response.Fail(c, ec)
@@ -335,7 +363,7 @@ func (h *Handler) AdminResetPassword(c *gin.Context) {
 		response.Fail(c, errcode.ErrParam)
 		return
 	}
-	if err := h.svc.ResetPassword(c.Request.Context(), id, req.Password); err != nil {
+	if err := h.svc.ResetPassword(c.Request.Context(), middleware.UID(c), id, req.Password); err != nil {
 		if ec, ok := err.(errcode.ErrCode); ok {
 			response.Fail(c, ec)
 			return

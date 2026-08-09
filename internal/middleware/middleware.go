@@ -144,6 +144,14 @@ func JWTAuth(mgr *jwt.Manager, subject string) gin.HandlerFunc {
 // RequirePerm 接口级权限校验: 从 redis 取 admin 的权限数字编码, 按菜单位比对
 // (admin 拥有该菜单下任意权限即视为拥有该菜单权限)
 func RequirePerm(permCode uint64) gin.HandlerFunc {
+	return RequirePermAny(permCode)
+}
+
+// RequirePermAny 接口级权限校验: 拥有任一目标权限编码即放行。
+// 与 RequirePerm 的区别是支持子菜单位编码(如"门店员工" 1000005003000):
+// 店长角色只有门店员工子菜单权限, 若门店接口按菜单位校验会误判店长可管理门店,
+// 故门店/员工接口改用子菜单位校验。
+func RequirePermAny(permCodes ...uint64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uidVal, ok := c.Get("uid")
 		if !ok {
@@ -166,15 +174,44 @@ func RequirePerm(permCode uint64) gin.HandlerFunc {
 			if err != nil {
 				continue
 			}
-			// 缓存编码归一到菜单位后与目标菜单编码比对
-			if domain.MenuCode(code) == permCode {
-				c.Next()
-				return
+			for _, required := range permCodes {
+				if permCodeMatch(code, required) {
+					c.Next()
+					return
+				}
 			}
 		}
 		response.Fail(c, errcode.ErrPermissionDenied)
 		c.Abort()
 	}
+}
+
+// permCodeMatch 数字权限编码匹配(与前端 matchPermissionCode 对齐):
+//  1. 精确命中;
+//  2. 上级覆盖: 拥有菜单/子菜单编码即拥有其下全部子级编码;
+//  3. 同级归一: required 为菜单位时 owned 归一到菜单位比对; required 为子菜单位时归一到子菜单位比对
+//     (拥有该菜单/子菜单下任意编码即视为拥有该级权限)。
+func permCodeMatch(owned, required uint64) bool {
+	if owned == required {
+		return true
+	}
+	// 上级覆盖: owned 为菜单位编码, required 落在该菜单下
+	if owned%1000000 == 0 && domain.MenuCode(required) == owned {
+		return true
+	}
+	// 上级覆盖: owned 为子菜单位编码, required 落在该子菜单下
+	if owned%1000 == 0 && domain.SubMenuCode(required) == owned {
+		return true
+	}
+	// 同级归一: required 为菜单位
+	if required%1000000 == 0 && domain.MenuCode(owned) == required {
+		return true
+	}
+	// 同级归一: required 为子菜单位
+	if required%1000 == 0 && domain.SubMenuCode(owned) == required {
+		return true
+	}
+	return false
 }
 
 // UID 从 gin.Context 取 uid (供 handler 使用)

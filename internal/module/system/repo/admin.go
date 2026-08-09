@@ -13,13 +13,15 @@ import (
 
 // AdminModel 管理员表 sys_admin 的 ORM 模型。
 type AdminModel struct {
-	ID        uint64  `gorm:"primaryKey"`
-	Username  string  `gorm:"size:32;uniqueIndex"`
-	Password  string  `gorm:"size:128;not null"`
-	RealName  string  `gorm:"size:32"`
-	Mobile    string  `gorm:"size:20;uniqueIndex"`
-	StoreID   *uint64 `gorm:"index"`
-	Status    int8    `gorm:"not null;default:1"`
+	ID       uint64  `gorm:"primaryKey"`
+	Username string  `gorm:"size:32;uniqueIndex"`
+	Password string  `gorm:"size:128;not null"`
+	RealName string  `gorm:"size:32"`
+	Mobile   string  `gorm:"size:20;uniqueIndex"`
+	StoreID  *uint64 `gorm:"index"`
+	// 注意: 不加 default 标签——GORM 对带 default 的零值字段会强制写 DEFAULT 占位符,
+	// 导致注册待审核场景的 status=0(禁用)被 DB 默认值覆盖为 1。status 由应用层全权控制。
+	Status    int8 `gorm:"not null"`
 	LastLogin *time.Time
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -170,11 +172,28 @@ func (r *AdminRepo) UpdateLastLogin(ctx context.Context, id uint64) error {
 		Update("last_login", now).Error
 }
 
-// List 管理员分页列表(keyword 模糊匹配用户名/姓名)
-func (r *AdminRepo) List(ctx context.Context, keyword string, page, size int) (int64, []*domain.Admin, error) {
+// List 管理员分页列表(keyword 模糊匹配用户名/姓名; adminType 区分平台/门店员工)
+//   - adminType="platform": 绑定 super_admin/platform_ops 角色的账号(平台管理员)
+//   - adminType="store": 绑定 store_admin/store_staff 角色或无角色(待审核)的账号(门店员工)
+//   - adminType="": 不过滤, 返回全部
+//   - storeID != nil: 按所属门店过滤(待审核账号 store_id 为 NULL, 仅在不按门店过滤时出现)
+//   - status != nil: 按启用状态过滤(0禁用/1正常; 门店员工页用于筛选待审核账号)
+func (r *AdminRepo) List(ctx context.Context, keyword, adminType string, storeID *uint64, status *int8, page, size int) (int64, []*domain.Admin, error) {
 	q := r.db.WithContext(ctx).Model(&AdminModel{})
 	if keyword != "" {
 		q = q.Where("username LIKE ? OR real_name LIKE ?", "%"+keyword+"%", "%"+keyword+"%")
+	}
+	switch adminType {
+	case "platform":
+		q = q.Where("id IN (SELECT ar.admin_id FROM sys_admin_role ar JOIN sys_role r ON r.id=ar.role_id WHERE r.code IN ('super_admin','platform_ops'))")
+	case "store":
+		q = q.Where("id IN (SELECT ar.admin_id FROM sys_admin_role ar JOIN sys_role r ON r.id=ar.role_id WHERE r.code IN ('store_admin','store_staff')) OR id NOT IN (SELECT admin_id FROM sys_admin_role)")
+	}
+	if storeID != nil {
+		q = q.Where("store_id = ?", *storeID)
+	}
+	if status != nil {
+		q = q.Where("status = ?", *status)
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
@@ -196,16 +215,49 @@ func (r *AdminRepo) List(ctx context.Context, keyword string, page, size int) (i
 }
 
 // Create 新增管理员, 成功后回写自增 ID 到 admin。
+// mobile 唯一索引(uk_mobile)允许多个 NULL 但不允许重复空串, 故 mobile 为空时省略该字段,
+// 让 DB 走默认值 NULL, 避免后台直接新增(不带手机号)时第二条记录触发唯一冲突。
+// 注意: status 零值(0=禁用, 注册待审核场景)会被 GORM 的 default:1 标签跳过导致落库为 1,
+// 故用 Select 显式列出字段强制写入零值。
 func (r *AdminRepo) Create(ctx context.Context, admin *domain.Admin) error {
 	m := AdminModel{
 		Username: admin.Username, Password: admin.Password, RealName: admin.RealName,
-		Mobile: admin.Mobile, StoreID: admin.StoreID, Status: admin.Status,
+		StoreID: admin.StoreID, Status: admin.Status,
 	}
-	if err := r.db.WithContext(ctx).Create(&m).Error; err != nil {
+	db := r.db.WithContext(ctx)
+	if admin.Mobile != "" {
+		m.Mobile = admin.Mobile
+		db = db.Select("Username", "Password", "RealName", "Mobile", "StoreID", "Status")
+	} else {
+		db = db.Select("Username", "Password", "RealName", "StoreID", "Status")
+	}
+	if err := db.Create(&m).Error; err != nil {
 		return err
 	}
 	admin.ID = m.ID
 	return nil
+}
+
+// StoreOpenExists 校验门店是否存在且营业中(注册申请门店用)。
+// 跨模块轻量直查 store 表, 避免 system 模块引入 store 模块依赖。
+func (r *AdminRepo) StoreOpenExists(ctx context.Context, id uint64) (bool, error) {
+	var cnt int64
+	err := r.db.WithContext(ctx).Table("store").Where("id = ? AND status = 1", id).Count(&cnt).Error
+	return cnt > 0, err
+}
+
+// StoreOption 注册页门店下拉项(仅暴露 id 与名称, 不含分账比例等内部字段)。
+type StoreOption struct {
+	ID   uint64 `json:"id"`
+	Name string `json:"name"`
+}
+
+// ListOpenStoreOptions 查询全部营业中门店的 id+name(注册页门店下拉用, 无需登录)。
+func (r *AdminRepo) ListOpenStoreOptions(ctx context.Context) ([]StoreOption, error) {
+	var out []StoreOption
+	err := r.db.WithContext(ctx).Table("store").
+		Select("id, name").Where("status = 1").Order("id").Scan(&out).Error
+	return out, err
 }
 
 // Update 更新管理员基础字段(real_name, status, store_id), store_id 允许置空(全平台)。
@@ -406,6 +458,31 @@ func (r *AdminRepo) RoleCodes(ctx context.Context, adminID uint64) ([]string, er
 		return nil, err
 	}
 	return codes, nil
+}
+
+// RoleCodesMap 批量查询多个管理员的角色 code 列表(管理员列表页展示用, 避免 N+1 查询)。
+func (r *AdminRepo) RoleCodesMap(ctx context.Context, adminIDs []uint64) (map[uint64][]string, error) {
+	out := make(map[uint64][]string, len(adminIDs))
+	if len(adminIDs) == 0 {
+		return out, nil
+	}
+	type row struct {
+		AdminID uint64
+		Code    string
+	}
+	var rows []row
+	err := r.db.WithContext(ctx).Table("sys_admin_role ar").
+		Select("ar.admin_id, ro.code").
+		Joins("JOIN sys_role ro ON ro.id = ar.role_id").
+		Where("ar.admin_id IN ?", adminIDs).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, rw := range rows {
+		out[rw.AdminID] = append(out[rw.AdminID], rw.Code)
+	}
+	return out, nil
 }
 
 // Menus 查询 admin 的菜单位(level=3)权限(树形, 这里返回扁平列表由前端组装)

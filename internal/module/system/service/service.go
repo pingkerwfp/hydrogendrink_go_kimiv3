@@ -164,13 +164,105 @@ func (s *Service) FindByID(ctx context.Context, id uint64) (*domain.Admin, error
 	return s.repo.FindByID(ctx, id)
 }
 
-// ListAdmins 管理员分页列表(keyword 模糊匹配用户名/姓名)
-func (s *Service) ListAdmins(ctx context.Context, keyword string, page, size int) (int64, []*domain.Admin, error) {
-	return s.repo.List(ctx, keyword, page, size)
+// storeScope 判定调用者是否为门店角色(店长/店员), 是则返回其 store_id。
+// 平台角色(super_admin/platform_ops)返回 (false, nil), 表示数据范围不受限。
+// 数据隔离的核心依据: 角色决定"能不能管员工"(路由层), store_id 决定"能管哪家店"(本层)。
+func (s *Service) storeScope(ctx context.Context, callerID uint64) (bool, *uint64, error) {
+	roles, err := s.repo.RoleCodes(ctx, callerID)
+	if err != nil {
+		return false, nil, err
+	}
+	isStore := slices.Contains(roles, domain.RoleStoreAdmin) || slices.Contains(roles, domain.RoleStoreStaff)
+	if !isStore {
+		return false, nil, nil
+	}
+	caller, err := s.repo.FindByID(ctx, callerID)
+	if err != nil {
+		return false, nil, err
+	}
+	if caller == nil {
+		return false, nil, errcode.ErrAdminNotFound
+	}
+	return true, caller.StoreID, nil
 }
 
-// CreateAdmin 新增管理员: 校验密码长度与用户名唯一, bcrypt 加密落库后分配角色
-func (s *Service) CreateAdmin(ctx context.Context, username, password, realName string, storeID *uint64, roleIDs []uint64) error {
+// checkStoreEmployee 校验目标账号是否属于店长可管理的范围:
+// 必须属于本店(store_id 一致)且角色仅为店员(store_staff)或无角色(待审核)。
+// 店长之间、平台账号、其他门店账号均不可被店长操作。
+func (s *Service) checkStoreEmployee(ctx context.Context, target *domain.Admin, myStoreID *uint64) error {
+	if myStoreID == nil || target.StoreID == nil || *target.StoreID != *myStoreID {
+		return errcode.ErrPermissionDenied
+	}
+	roles, err := s.repo.RoleCodes(ctx, target.ID)
+	if err != nil {
+		return err
+	}
+	for _, r := range roles {
+		if r != domain.RoleStoreStaff {
+			return errcode.ErrPermissionDenied
+		}
+	}
+	return nil
+}
+
+// staffRoleID 查询内置店员角色 ID(店长创建/审核员工时强制分配)。
+func (s *Service) staffRoleID(ctx context.Context) (uint64, error) {
+	role, err := s.repo.FindRoleByCode(ctx, domain.RoleStoreStaff)
+	if err != nil {
+		return 0, err
+	}
+	if role == nil {
+		return 0, errcode.ErrNotFound
+	}
+	return role.ID, nil
+}
+
+// ListAdmins 管理员分页列表(keyword 模糊匹配用户名/姓名; adminType 区分平台/门店员工;
+// storeID/status 为可选过滤, nil 表示不过滤)。
+// 数据隔离: 门店角色(店长)调用时强制只看本店员工, 忽略传入的 adminType/storeID。
+func (s *Service) ListAdmins(ctx context.Context, callerID uint64, keyword, adminType string, storeID *uint64, status *int8, page, size int) (int64, []*domain.Admin, error) {
+	isStore, myStoreID, err := s.storeScope(ctx, callerID)
+	if err != nil {
+		return 0, nil, err
+	}
+	if isStore {
+		adminType = "store"
+		storeID = myStoreID
+	}
+	total, list, err := s.repo.List(ctx, keyword, adminType, storeID, status, page, size)
+	if err != nil {
+		return 0, nil, err
+	}
+	// 批量填充角色编码(列表页区分店长/店员/待审核, 避免 N+1)
+	ids := make([]uint64, 0, len(list))
+	for _, a := range list {
+		ids = append(ids, a.ID)
+	}
+	roleMap, err := s.repo.RoleCodesMap(ctx, ids)
+	if err != nil {
+		return 0, nil, err
+	}
+	for _, a := range list {
+		a.RoleCodes = roleMap[a.ID]
+	}
+	return total, list, nil
+}
+
+// CreateAdmin 新增管理员: 校验密码长度与用户名唯一, bcrypt 加密落库后分配角色。
+// 数据隔离: 店长创建时强制归属本店且固定分配店员角色(店长不能任命店长/平台角色)。
+func (s *Service) CreateAdmin(ctx context.Context, callerID uint64, username, password, realName string, storeID *uint64, roleIDs []uint64) error {
+	isStore, myStoreID, err := s.storeScope(ctx, callerID)
+	if err != nil {
+		return err
+	}
+	if isStore {
+		storeID = myStoreID
+		staffID, err := s.staffRoleID(ctx)
+		if err != nil {
+			return err
+		}
+		roleIDs = []uint64{staffID}
+	}
 	if len(password) < 6 {
 		return errcode.ErrParam
 	}
@@ -195,10 +287,13 @@ func (s *Service) CreateAdmin(ctx context.Context, username, password, realName 
 	return s.repo.AssignRoles(ctx, admin.ID, roleIDs)
 }
 
-// Register 管理员自助注册(需手机号+验证码)。
-// 注册后默认禁用(Status=Banned)且不分配角色, 需超管在「管理员管理」审核:
-// 分配门店与角色(如 store_admin)并启用后, 该账号方可登录。
-func (s *Service) Register(ctx context.Context, username, password, mobile, code string) error {
+// Register 管理员自助注册(需手机号+验证码, 可选申请门店)。
+// 注册后默认禁用(Status=Banned)且不分配角色, 进入"待审核"状态:
+//   - 选了门店(storeID != nil): 由该店店长在「门店员工」页审核(启用+分配店员角色)
+//   - 未选门店: 由平台管理员在「门店员工」页分配门店并审核
+//
+// 注册语义永远是"申请成为店员", 店长由平台管理员任命, 不走注册申请。
+func (s *Service) Register(ctx context.Context, username, password, mobile, code string, storeID *uint64) error {
 	if len(password) < 6 {
 		return errcode.ErrParam
 	}
@@ -221,6 +316,16 @@ func (s *Service) Register(ctx context.Context, username, password, mobile, code
 	if mobileExist != nil {
 		return errcode.ErrMobileExists
 	}
+	// 申请门店校验: 门店须存在且营业中
+	if storeID != nil {
+		ok, err := s.repo.StoreOpenExists(ctx, *storeID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errcode.ErrNotFound
+		}
+	}
 	// 验证码校验
 	if err := s.verifyCode(ctx, mobile, sms.SceneRegister, code); err != nil {
 		return err
@@ -232,13 +337,18 @@ func (s *Service) Register(ctx context.Context, username, password, mobile, code
 	}
 	admin := &domain.Admin{
 		Username: username, Password: string(hash), RealName: "",
-		Mobile: mobile, StoreID: nil, Status: domain.AdminStatusBanned,
+		Mobile: mobile, StoreID: storeID, Status: domain.AdminStatusBanned,
 	}
 	if err := s.repo.Create(ctx, admin); err != nil {
 		return err
 	}
-	// 待审核账号暂不分配角色, 由超管审核时分配门店与角色
+	// 待审核账号暂不分配角色, 由店长/平台审核时分配店员角色
 	return nil
+}
+
+// ListOpenStores 注册页门店下拉(营业中门店 id+name, 无需登录)。
+func (s *Service) ListOpenStores(ctx context.Context) ([]repo.StoreOption, error) {
+	return s.repo.ListOpenStoreOptions(ctx)
 }
 
 // SendCode 发送短信验证码: 格式校验 → 场景约束 → 频率锁 → 生成码 → Redis 存储 → 发送。
@@ -364,7 +474,9 @@ func (s *Service) ResetPasswordByMobile(ctx context.Context, mobile, code, newPa
 	return s.repo.ResetPassword(ctx, admin.ID, string(hash))
 }
 
-// UpdateAdmin 更新管理员(姓名/状态/门店)并重新分配角色, 不允许禁用自己
+// UpdateAdmin 更新管理员(姓名/状态/门店)并重新分配角色, 不允许禁用自己。
+// 数据隔离: 店长仅可编辑本店店员/待审核账号, 门店强制为本店, 角色强制为店员
+// (审核待审核账号的场景正是"启用+赋店员角色"; 店长不可调整角色/门店归属)。
 func (s *Service) UpdateAdmin(ctx context.Context, operatorID, id uint64, realName string, status int8, storeID *uint64, roleIDs []uint64) error {
 	admin, err := s.repo.FindByID(ctx, id)
 	if err != nil {
@@ -375,6 +487,21 @@ func (s *Service) UpdateAdmin(ctx context.Context, operatorID, id uint64, realNa
 	}
 	if id == operatorID && status != domain.AdminStatusNormal {
 		return errcode.ErrParam
+	}
+	isStore, myStoreID, err := s.storeScope(ctx, operatorID)
+	if err != nil {
+		return err
+	}
+	if isStore {
+		if err := s.checkStoreEmployee(ctx, admin, myStoreID); err != nil {
+			return err
+		}
+		storeID = myStoreID
+		staffID, err := s.staffRoleID(ctx)
+		if err != nil {
+			return err
+		}
+		roleIDs = []uint64{staffID}
 	}
 	admin.RealName = realName
 	admin.Status = status
@@ -390,8 +517,9 @@ func (s *Service) UpdateAdmin(ctx context.Context, operatorID, id uint64, realNa
 	return nil
 }
 
-// ResetPassword 重置管理员密码(最短6位, bcrypt 加密)
-func (s *Service) ResetPassword(ctx context.Context, id uint64, newPassword string) error {
+// ResetPassword 重置管理员密码(最短6位, bcrypt 加密)。
+// 数据隔离: 店长仅可重置本店店员的密码。
+func (s *Service) ResetPassword(ctx context.Context, operatorID, id uint64, newPassword string) error {
 	if len(newPassword) < 6 {
 		return errcode.ErrParam
 	}
@@ -401,6 +529,15 @@ func (s *Service) ResetPassword(ctx context.Context, id uint64, newPassword stri
 	}
 	if admin == nil {
 		return errcode.ErrAdminNotFound
+	}
+	isStore, myStoreID, err := s.storeScope(ctx, operatorID)
+	if err != nil {
+		return err
+	}
+	if isStore {
+		if err := s.checkStoreEmployee(ctx, admin, myStoreID); err != nil {
+			return err
+		}
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
@@ -431,7 +568,8 @@ func (s *Service) ChangePassword(ctx context.Context, adminID uint64, oldPasswor
 	return s.repo.ResetPassword(ctx, adminID, string(hash))
 }
 
-// SetAdminStatus 启用/禁用管理员, 不允许禁用自己
+// SetAdminStatus 启用/禁用管理员, 不允许禁用自己。
+// 数据隔离: 店长仅可启停本店店员(审核"启用"也走这里之外的 UpdateAdmin, 此处防越权)。
 func (s *Service) SetAdminStatus(ctx context.Context, operatorID, id uint64, status int8) error {
 	if id == operatorID && status != domain.AdminStatusNormal {
 		return errcode.ErrParam
@@ -443,12 +581,21 @@ func (s *Service) SetAdminStatus(ctx context.Context, operatorID, id uint64, sta
 	if admin == nil {
 		return errcode.ErrAdminNotFound
 	}
+	isStore, myStoreID, err := s.storeScope(ctx, operatorID)
+	if err != nil {
+		return err
+	}
+	if isStore {
+		if err := s.checkStoreEmployee(ctx, admin, myStoreID); err != nil {
+			return err
+		}
+	}
 	admin.Status = status
 	return s.repo.Update(ctx, admin)
 }
 
 // DeleteAdmin 删除管理员: 不允许删除自己, 也不允许删除绑定超管角色的账号(避免误删导致无人可管理系统)。
-// 删除后清理其权限缓存, 防止已签发的 token 在缓存过期前仍持有权限。
+// 数据隔离: 店长仅可删除本店店员。删除后清理其权限缓存, 防止已签发的 token 在缓存过期前仍持有权限。
 func (s *Service) DeleteAdmin(ctx context.Context, operatorID, id uint64) error {
 	if id == operatorID {
 		return errcode.ErrParam
@@ -459,6 +606,15 @@ func (s *Service) DeleteAdmin(ctx context.Context, operatorID, id uint64) error 
 	}
 	if admin == nil {
 		return errcode.ErrAdminNotFound
+	}
+	isStore, myStoreID, err := s.storeScope(ctx, operatorID)
+	if err != nil {
+		return err
+	}
+	if isStore {
+		if err := s.checkStoreEmployee(ctx, admin, myStoreID); err != nil {
+			return err
+		}
 	}
 	// 保护超管角色账号
 	roleCodes, err := s.repo.RoleCodes(ctx, id)
