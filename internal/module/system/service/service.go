@@ -1,0 +1,401 @@
+// Package service 实现后台管理员登录/登出、权限缓存、菜单与个人信息等系统领域逻辑。
+package service
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"time"
+
+	"hydrogen-drink/water-server/internal/module/system/domain"
+	"hydrogen-drink/water-server/internal/module/system/repo"
+	"hydrogen-drink/water-server/internal/pkg/cache"
+	"hydrogen-drink/water-server/internal/pkg/errcode"
+	"hydrogen-drink/water-server/internal/pkg/jwt"
+	"hydrogen-drink/water-server/internal/pkg/logger"
+
+	"go.uber.org/zap"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// Service 系统领域服务, 依赖管理员仓储与 JWT 管理器。
+type Service struct {
+	repo   *repo.AdminRepo
+	jwtMgr *jwt.Manager
+}
+
+// New 构造系统领域 Service。
+func New(r *repo.AdminRepo, jwtMgr *jwt.Manager) *Service {
+	return &Service{repo: r, jwtMgr: jwtMgr}
+}
+
+// Login 后台登录
+func (s *Service) Login(ctx context.Context, username, password, ip, ua string) (access, refresh string, err error) {
+	admin, err := s.repo.FindByUsername(ctx, username)
+	if err != nil {
+		return "", "", err
+	}
+	if admin == nil {
+		s.recordLogin(ctx, 0, username, ip, ua, false, "admin not found")
+		return "", "", errcode.ErrPasswordWrong
+	}
+	if admin.Status != domain.AdminStatusNormal {
+		s.recordLogin(ctx, admin.ID, username, ip, ua, false, "admin banned")
+		return "", "", errcode.ErrAdminNotFound
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(admin.Password), []byte(password)); err != nil {
+		s.recordLogin(ctx, admin.ID, username, ip, ua, false, "password wrong")
+		return "", "", errcode.ErrPasswordWrong
+	}
+	// 校验通过, 签发双 token(角色标识 admin), 权限随后缓存到 redis
+	access, refresh, err = s.jwtMgr.Issue(admin.ID, "admin", admin.StoreID, admin.Username)
+	if err != nil {
+		return "", "", err
+	}
+	_ = s.repo.UpdateLastLogin(ctx, admin.ID)
+	s.recordLogin(ctx, admin.ID, username, ip, ua, true, "")
+	// 权限缓存到 redis (TTL 与 access token 同步)
+	s.cachePerms(ctx, admin.ID)
+	return access, refresh, nil
+}
+
+// Logout 退出: 加入黑名单
+func (s *Service) Logout(ctx context.Context, token string, exp int64) error {
+	ttl := time.Until(time.Unix(exp, 0))
+	if ttl > 0 {
+		return cache.Set(ctx, fmt.Sprintf("jwt:black:%s", token), "1", ttl)
+	}
+	return nil
+}
+
+// cachePerms 权限缓存到 redis set(数字编码转字符串存储)
+func (s *Service) cachePerms(ctx context.Context, adminID uint64) {
+	codes, err := s.repo.PermCodes(ctx, adminID)
+	if err != nil {
+		logger.L().Error("load perm codes failed", zap.Uint64("admin", adminID), zap.Error(err))
+		return
+	}
+	key := fmt.Sprintf("perm:%d", adminID)
+	_ = cache.Del(ctx, key)
+	if len(codes) > 0 {
+		members := make([]any, len(codes))
+		for i, c := range codes {
+			members[i] = strconv.FormatUint(c, 10)
+		}
+		_ = cache.Client().SAdd(ctx, key, members...).Err()
+		_ = cache.Client().Expire(ctx, key, 2*time.Hour).Err()
+	}
+}
+
+// Menus 动态菜单
+func (s *Service) Menus(ctx context.Context, adminID uint64) ([]domain.Permission, error) {
+	return s.repo.Menus(ctx, adminID)
+}
+
+// Me 当前登录管理员信息(含角色/权限, 供 B 端登录后拉取)
+type Me struct {
+	ID          uint64   `json:"id"`
+	Username    string   `json:"username"`
+	RealName    string   `json:"real_name"`
+	StoreID     *uint64  `json:"store_id"`
+	Roles       []string `json:"roles"`
+	Permissions []uint64 `json:"permissions"`
+}
+
+// MeInfo 查询当前管理员信息(含角色 code 与权限数字编码列表), 供 B 端登录后拉取。
+func (s *Service) MeInfo(ctx context.Context, adminID uint64) (*Me, error) {
+	admin, err := s.repo.FindByID(ctx, adminID)
+	if err != nil {
+		return nil, err
+	}
+	if admin == nil {
+		return nil, errcode.ErrAdminNotFound
+	}
+	roles, err := s.repo.RoleCodes(ctx, adminID)
+	if err != nil {
+		return nil, err
+	}
+	perms, err := s.repo.PermCodes(ctx, adminID)
+	if err != nil {
+		return nil, err
+	}
+	if roles == nil {
+		roles = []string{}
+	}
+	if perms == nil {
+		perms = []uint64{}
+	}
+	return &Me{
+		ID: admin.ID, Username: admin.Username, RealName: admin.RealName,
+		StoreID: admin.StoreID, Roles: roles, Permissions: perms,
+	}, nil
+}
+
+// RecordOp 操作审计日志
+func (s *Service) RecordOp(ctx context.Context, l *domain.OpLog) {
+	if l.CreatedAt.IsZero() {
+		l.CreatedAt = time.Now()
+	}
+	if err := s.repo.InsertOpLog(ctx, l); err != nil {
+		logger.L().Error("insert op log failed", zap.Error(err))
+	}
+}
+
+func (s *Service) recordLogin(ctx context.Context, adminID uint64, username, ip, ua string, success bool, msg string) {
+	_ = s.repo.InsertLoginLog(ctx, &domain.LoginLog{
+		AdminID: adminID, Username: username, IP: ip, UA: ua,
+		Success: success, Msg: msg,
+	})
+}
+
+// FindByID 供中间件/其他模块用
+func (s *Service) FindByID(ctx context.Context, id uint64) (*domain.Admin, error) {
+	return s.repo.FindByID(ctx, id)
+}
+
+// ListAdmins 管理员分页列表(keyword 模糊匹配用户名/姓名)
+func (s *Service) ListAdmins(ctx context.Context, keyword string, page, size int) (int64, []*domain.Admin, error) {
+	return s.repo.List(ctx, keyword, page, size)
+}
+
+// CreateAdmin 新增管理员: 校验密码长度与用户名唯一, bcrypt 加密落库后分配角色
+func (s *Service) CreateAdmin(ctx context.Context, username, password, realName string, storeID *uint64, roleIDs []uint64) error {
+	if len(password) < 6 {
+		return errcode.ErrParam
+	}
+	exist, err := s.repo.FindByUsername(ctx, username)
+	if err != nil {
+		return err
+	}
+	if exist != nil {
+		return errcode.ErrConflict
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	admin := &domain.Admin{
+		Username: username, Password: string(hash), RealName: realName,
+		StoreID: storeID, Status: domain.AdminStatusNormal,
+	}
+	if err := s.repo.Create(ctx, admin); err != nil {
+		return err
+	}
+	return s.repo.AssignRoles(ctx, admin.ID, roleIDs)
+}
+
+// UpdateAdmin 更新管理员(姓名/状态/门店)并重新分配角色, 不允许禁用自己
+func (s *Service) UpdateAdmin(ctx context.Context, operatorID, id uint64, realName string, status int8, storeID *uint64, roleIDs []uint64) error {
+	admin, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if admin == nil {
+		return errcode.ErrAdminNotFound
+	}
+	if id == operatorID && status != domain.AdminStatusNormal {
+		return errcode.ErrParam
+	}
+	admin.RealName = realName
+	admin.Status = status
+	admin.StoreID = storeID
+	if err := s.repo.Update(ctx, admin); err != nil {
+		return err
+	}
+	if err := s.repo.AssignRoles(ctx, id, roleIDs); err != nil {
+		return err
+	}
+	// 角色变更后刷新权限缓存, 避免旧权限残留到缓存过期
+	s.cachePerms(ctx, id)
+	return nil
+}
+
+// ResetPassword 重置管理员密码(最短6位, bcrypt 加密)
+func (s *Service) ResetPassword(ctx context.Context, id uint64, newPassword string) error {
+	if len(newPassword) < 6 {
+		return errcode.ErrParam
+	}
+	admin, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if admin == nil {
+		return errcode.ErrAdminNotFound
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return s.repo.ResetPassword(ctx, id, string(hash))
+}
+
+// ChangePassword 管理员修改自己的密码(验证旧密码, 最短6位, bcrypt 加密)
+func (s *Service) ChangePassword(ctx context.Context, adminID uint64, oldPassword, newPassword string) error {
+	if len(newPassword) < 6 {
+		return errcode.ErrParam
+	}
+	admin, err := s.repo.FindByID(ctx, adminID)
+	if err != nil {
+		return err
+	}
+	if admin == nil {
+		return errcode.ErrAdminNotFound
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(admin.Password), []byte(oldPassword)); err != nil {
+		return errcode.ErrPasswordWrong
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return s.repo.ResetPassword(ctx, adminID, string(hash))
+}
+
+// SetAdminStatus 启用/禁用管理员, 不允许禁用自己
+func (s *Service) SetAdminStatus(ctx context.Context, operatorID, id uint64, status int8) error {
+	if id == operatorID && status != domain.AdminStatusNormal {
+		return errcode.ErrParam
+	}
+	admin, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if admin == nil {
+		return errcode.ErrAdminNotFound
+	}
+	admin.Status = status
+	return s.repo.Update(ctx, admin)
+}
+
+// ListRoles 全部角色(新增/编辑管理员时分配角色用)
+func (s *Service) ListRoles(ctx context.Context) ([]domain.Role, error) {
+	return s.repo.ListRoles(ctx)
+}
+
+// validDataScope 校验角色数据范围枚举值(1全部 2本店 3本人)
+func validDataScope(scope int8) bool {
+	return scope == domain.DataScopeAll || scope == domain.DataScopeStore || scope == domain.DataScopeSelf
+}
+
+// CreateRole 新增角色: 校验数据范围合法且 code 唯一
+func (s *Service) CreateRole(ctx context.Context, code, name string, dataScope int8) error {
+	if code == "" || name == "" || !validDataScope(dataScope) {
+		return errcode.ErrParam
+	}
+	exist, err := s.repo.FindRoleByCode(ctx, code)
+	if err != nil {
+		return err
+	}
+	if exist != nil {
+		return errcode.ErrConflict
+	}
+	return s.repo.CreateRole(ctx, &domain.Role{Code: code, Name: name, DataScope: dataScope})
+}
+
+// UpdateRole 编辑角色(仅名称/数据范围, code 不可改), 超管角色禁止编辑
+func (s *Service) UpdateRole(ctx context.Context, id uint64, name string, dataScope int8) error {
+	if name == "" || !validDataScope(dataScope) {
+		return errcode.ErrParam
+	}
+	role, err := s.repo.FindRoleByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if role == nil {
+		return errcode.ErrNotFound
+	}
+	if role.Code == domain.RoleSuperAdmin {
+		return errcode.ErrPermissionDenied
+	}
+	role.Name = name
+	role.DataScope = dataScope
+	return s.repo.UpdateRole(ctx, role)
+}
+
+// DeleteRole 删除角色: 超管角色禁止删除, 有管理员绑定时禁止删除
+func (s *Service) DeleteRole(ctx context.Context, id uint64) error {
+	role, err := s.repo.FindRoleByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if role == nil {
+		return errcode.ErrNotFound
+	}
+	if role.Code == domain.RoleSuperAdmin {
+		return errcode.ErrPermissionDenied
+	}
+	cnt, err := s.repo.CountAdminsByRole(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cnt > 0 {
+		return errcode.ErrConflict
+	}
+	return s.repo.DeleteRole(ctx, id)
+}
+
+// RolePermissionIDs 查询角色已分配的权限 ID 列表(分配权限回显用)。
+func (s *Service) RolePermissionIDs(ctx context.Context, roleID uint64) ([]uint64, error) {
+	return s.repo.RolePermissionIDs(ctx, roleID)
+}
+
+// AssignRolePermissions 全量替换角色权限(事务内先删后插), 分配后清除该角色下所有管理员的权限缓存
+func (s *Service) AssignRolePermissions(ctx context.Context, roleID uint64, permissionIDs []uint64) error {
+	role, err := s.repo.FindRoleByID(ctx, roleID)
+	if err != nil {
+		return err
+	}
+	if role == nil {
+		return errcode.ErrNotFound
+	}
+	if err := s.repo.AssignRolePermissions(ctx, roleID, permissionIDs); err != nil {
+		return err
+	}
+	// 权限缓存按 admin 存储(perm:{adminID}), 角色权限变更后清除该角色下所有管理员的缓存
+	adminIDs, err := s.repo.AdminIDsByRole(ctx, roleID)
+	if err != nil {
+		logger.L().Error("list admins by role failed", zap.Uint64("role", roleID), zap.Error(err))
+		return nil
+	}
+	for _, adminID := range adminIDs {
+		_ = cache.Del(ctx, fmt.Sprintf("perm:%d", adminID))
+	}
+	return nil
+}
+
+// PermNode 权限树节点(children 递归组装, 供前端 Tree 组件直接使用)
+type PermNode struct {
+	ID       uint64      `json:"id"`
+	ParentID uint64      `json:"parent_id"`
+	Code     uint64      `json:"code"`
+	Name     string      `json:"name"`
+	Type     int8        `json:"type"`
+	Level    int8        `json:"level"`
+	Path     string      `json:"path"`
+	Children []*PermNode `json:"children"`
+}
+
+// PermissionTree 查询全部权限并按 parent_id 组装为树形结构
+func (s *Service) PermissionTree(ctx context.Context) ([]*PermNode, error) {
+	perms, err := s.repo.ListPermissions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	nodes := make(map[uint64]*PermNode, len(perms))
+	for _, p := range perms {
+		nodes[p.ID] = &PermNode{
+			ID: p.ID, ParentID: p.ParentID, Code: p.Code, Name: p.Name,
+			Type: p.Type, Level: p.Level, Path: p.Path, Children: []*PermNode{},
+		}
+	}
+	tree := make([]*PermNode, 0)
+	for _, p := range perms {
+		node := nodes[p.ID]
+		if parent, ok := nodes[p.ParentID]; ok && p.ParentID != 0 {
+			parent.Children = append(parent.Children, node)
+		} else {
+			tree = append(tree, node)
+		}
+	}
+	return tree, nil
+}

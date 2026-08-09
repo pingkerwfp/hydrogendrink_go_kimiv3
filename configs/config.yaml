@@ -1,0 +1,42 @@
+app:
+  name: water-platform
+  env: dev
+  port: 8765
+
+mysql:
+  host: 127.0.0.1
+  port: 13306
+  user: dev
+  password: dev123
+  db: water
+  max_open: 100
+  max_idle: 20
+
+redis:
+  addr: 127.0.0.1:6379
+  password: ""
+  db: 0
+
+jwt:
+  secret: "change-me-in-prod-please-use-32-bytes-key!!"
+  access_ttl: 7200        # seconds, 2h
+  refresh_ttl: 604800     # seconds, 7d
+  issuer: water-platform
+
+mqtt:
+  broker: "tcp://127.0.0.1:1883"
+  user: ""
+  password: ""
+  client_id: water-platform-server
+
+wechat:
+  appid: "your-appid"
+  secret: "your-secret"
+  mch_id: "your-mch-id"
+  mch_key: "your-mch-key-v3"
+  notify_url: "https://your-domain.com/api/v1/pay/wechat/notify"
+  refund_notify_url: "https://your-domain.com/api/v1/pay/wechat/refund/notify"
+
+log:
+  level: info
+  dir: ./logs

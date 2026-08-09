@@ -1,0 +1,121 @@
+# Water Platform 一键启动全栈环境
+# 服务: MySQL 8.4 + Redis 8 + EMQX 5.8 + migrate(一次性初始化) + app(后端)
+#
+# 用法:
+#   启动:   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#   停止:   docker compose -f deploy/docker/docker-compose.yml down
+#   重置:   docker compose -f deploy/docker/docker-compose.yml down -v  (清数据卷, 下次 up 重新初始化)
+#   日志:   docker compose -f deploy/docker/docker-compose.yml logs -f app
+#
+# 注意: 端口与 dev-services/compose.yaml 相同(13306/6379/1883/8765), 两套环境不要同时启动
+
+name: water-platform
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: water-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root123
+      MYSQL_DATABASE: water # 自动建库并授予 dev 用户全部权限
+      MYSQL_USER: dev
+      MYSQL_PASSWORD: dev123
+    ports:
+      - "13306:3306" # 与本地开发约定一致, 宿主机工具/本地 go run 可直接连
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-udev", "-pdev123", "--silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  redis:
+    image: redis:8
+    container_name: water-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  emqx:
+    image: emqx/emqx:5.8.0
+    container_name: water-emqx
+    restart: unless-stopped
+    ports:
+      - "1883:1883"   # MQTT
+      - "8083:8083"   # MQTT over WebSocket
+      - "18083:18083" # Dashboard (默认 admin/public)
+    volumes:
+      - emqx-data:/opt/emqx/data
+    healthcheck:
+      test: ["CMD", "emqx", "ctl", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # 一次性初始化: 等 MySQL 健康后执行 init.sql; 已初始化(存在 wallet 表)则跳过, 可反复 up
+  migrate:
+    image: mysql:8.4
+    container_name: water-migrate
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        until mysqladmin ping -hmysql -udev -pdev123 --silent; do
+          echo "[migrate] waiting mysql..."; sleep 2;
+        done
+        initialized=$$(mysql -hmysql -udev -pdev123 -N -s -e \
+          "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='water' AND table_name='wallet'")
+        if [ "$$initialized" = "1" ]; then
+          echo "[migrate] database already initialized, skip"
+        else
+          mysql -hmysql -udev -pdev123 < /sql/init.sql
+          echo "[migrate] init.sql applied"
+        fi
+    volumes:
+      - ../../migrations:/sql:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build:
+      context: ../../
+      dockerfile: deploy/docker/Dockerfile
+    image: water-platform:latest
+    container_name: water-app
+    restart: unless-stopped
+    environment:
+      - CONFIG_PATH=/app/configs/config.docker.yaml
+    ports:
+      - "8765:8765"
+    volumes:
+      - ../../logs:/app/logs
+    depends_on:
+      migrate: # 库结构就绪后再启动, 否则 db.Init 失败直接 Fatal
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      emqx:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8765/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  mysql-data:
+  redis-data:
+  emqx-data:
