@@ -18,7 +18,7 @@ CREATE TABLE `user_member` (
   `updated_at` DATETIME     NOT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_open_id` (`open_id`),
-  KEY `idx_mobile` (`mobile`),
+  UNIQUE KEY `uk_mobile` (`mobile`),
   KEY `idx_store` (`store_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='会员表';
 
@@ -195,13 +195,15 @@ CREATE TABLE `sys_admin` (
   `username`   VARCHAR(32) NOT NULL,
   `password`   VARCHAR(128) NOT NULL COMMENT 'bcrypt',
   `real_name`  VARCHAR(32) DEFAULT NULL,
+  `mobile`     VARCHAR(20) DEFAULT NULL COMMENT '手机号',
   `store_id`   BIGINT UNSIGNED DEFAULT NULL COMMENT 'NULL=全平台',
   `status`     TINYINT NOT NULL DEFAULT 1,
   `last_login` DATETIME DEFAULT NULL,
   `created_at` DATETIME NOT NULL,
   `updated_at` DATETIME NOT NULL,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_username` (`username`)
+  UNIQUE KEY `uk_username` (`username`),
+  UNIQUE KEY `uk_mobile` (`mobile`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='管理员';
 
 CREATE TABLE `sys_role` (

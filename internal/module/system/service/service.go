@@ -3,31 +3,41 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"time"
 
 	"hydrogen-drink/water-server/internal/module/system/domain"
 	"hydrogen-drink/water-server/internal/module/system/repo"
 	"hydrogen-drink/water-server/internal/pkg/cache"
+	"hydrogen-drink/water-server/internal/pkg/config"
 	"hydrogen-drink/water-server/internal/pkg/errcode"
 	"hydrogen-drink/water-server/internal/pkg/jwt"
 	"hydrogen-drink/water-server/internal/pkg/logger"
+	"hydrogen-drink/water-server/internal/pkg/sms"
 
+	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 )
 
-// Service 系统领域服务, 依赖管理员仓储与 JWT 管理器。
+// Service 系统领域服务, 依赖管理员仓储、JWT 管理器与短信发送器。
 type Service struct {
-	repo   *repo.AdminRepo
-	jwtMgr *jwt.Manager
+	repo      *repo.AdminRepo
+	jwtMgr    *jwt.Manager
+	smsSender sms.Sender
+	smsCfg    config.SMSConfig
 }
 
 // New 构造系统领域 Service。
-func New(r *repo.AdminRepo, jwtMgr *jwt.Manager) *Service {
-	return &Service{repo: r, jwtMgr: jwtMgr}
+func New(r *repo.AdminRepo, jwtMgr *jwt.Manager, smsSender sms.Sender, smsCfg config.SMSConfig) *Service {
+	return &Service{repo: r, jwtMgr: jwtMgr, smsSender: smsSender, smsCfg: smsCfg}
 }
+
+// mobileRegexp 国内手机号格式: 1[3-9]xxxxxxxxx
+var mobileRegexp = regexp.MustCompile(`^1[3-9]\d{9}$`)
 
 // Login 后台登录
 func (s *Service) Login(ctx context.Context, username, password, ip, ua string) (access, refresh string, err error) {
@@ -184,9 +194,170 @@ func (s *Service) CreateAdmin(ctx context.Context, username, password, realName 
 	return s.repo.AssignRoles(ctx, admin.ID, roleIDs)
 }
 
-// Register 管理员自助注册(默认绑定平台运营角色 id=2, data_scope=1 全部)
-func (s *Service) Register(ctx context.Context, username, password string) error {
-	return s.CreateAdmin(ctx, username, password, "", nil, []uint64{2})
+// Register 管理员自助注册(默认绑定平台运营角色 id=2, 需手机号+验证码)。
+func (s *Service) Register(ctx context.Context, username, password, mobile, code string) error {
+	if len(password) < 6 {
+		return errcode.ErrParam
+	}
+	if !mobileRegexp.MatchString(mobile) {
+		return errcode.ErrMobileInvalid
+	}
+	// 用户名唯一校验
+	exist, err := s.repo.FindByUsername(ctx, username)
+	if err != nil {
+		return err
+	}
+	if exist != nil {
+		return errcode.ErrConflict
+	}
+	// 手机号唯一校验
+	mobileExist, err := s.repo.FindByMobile(ctx, mobile)
+	if err != nil {
+		return err
+	}
+	if mobileExist != nil {
+		return errcode.ErrMobileExists
+	}
+	// 验证码校验
+	if err := s.verifyCode(ctx, mobile, sms.SceneRegister, code); err != nil {
+		return err
+	}
+	// bcrypt 加密落库
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	admin := &domain.Admin{
+		Username: username, Password: string(hash), RealName: "",
+		Mobile: mobile, StoreID: nil, Status: domain.AdminStatusNormal,
+	}
+	if err := s.repo.Create(ctx, admin); err != nil {
+		return err
+	}
+	return s.repo.AssignRoles(ctx, admin.ID, []uint64{2})
+}
+
+// SendCode 发送短信验证码: 格式校验 → 场景约束 → 频率锁 → 生成码 → Redis 存储 → 发送。
+func (s *Service) SendCode(ctx context.Context, mobile string, scene sms.Scene) error {
+	if !mobileRegexp.MatchString(mobile) {
+		return errcode.ErrMobileInvalid
+	}
+	// 场景约束: register 要求手机号未注册; login/reset 要求已注册
+	exist, err := s.repo.FindByMobile(ctx, mobile)
+	if err != nil {
+		return err
+	}
+	switch scene {
+	case sms.SceneRegister:
+		if exist != nil {
+			return errcode.ErrMobileExists
+		}
+	case sms.SceneLogin, sms.SceneReset:
+		if exist == nil {
+			return errcode.ErrMobileNotFound
+		}
+	default:
+		return errcode.ErrParam
+	}
+	// 频率锁: 60s 内不允许重复发送
+	interval := time.Duration(s.smsCfg.SendInterval) * time.Second
+	if interval == 0 {
+		interval = 60 * time.Second
+	}
+	lockKey := fmt.Sprintf("sms:lock:%s:%s", scene, mobile)
+	ok, err := cache.SetNX(ctx, lockKey, "1", interval)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errcode.ErrTooMany
+	}
+	// 生成验证码: mock 模式使用固定后门码
+	code := s.smsCfg.MockCode
+	if code == "" {
+		code = "888888"
+	}
+	// Redis 存储验证码
+	ttl := time.Duration(s.smsCfg.CodeTTL) * time.Second
+	if ttl == 0 {
+		ttl = 5 * time.Minute
+	}
+	codeKey := fmt.Sprintf("sms:code:%s:%s", scene, mobile)
+	if err := cache.Set(ctx, codeKey, code, ttl); err != nil {
+		return err
+	}
+	// 调用 SMS 发送器(mock 模式仅日志输出)
+	if err := s.smsSender.Send(ctx, mobile, scene, code); err != nil {
+		return errcode.ErrInternal
+	}
+	return nil
+}
+
+// verifyCode 校验验证码: 从 Redis 取码比对, 成功则删除 key。
+func (s *Service) verifyCode(ctx context.Context, mobile string, scene sms.Scene, code string) error {
+	codeKey := fmt.Sprintf("sms:code:%s:%s", scene, mobile)
+	saved, err := cache.Get(ctx, codeKey)
+	if errors.Is(err, redis.Nil) {
+		return errcode.ErrCodeNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if saved != code {
+		return errcode.ErrCodeWrong
+	}
+	// 验证通过, 删除验证码防止重放
+	_ = cache.Del(ctx, codeKey)
+	return nil
+}
+
+// LoginByMobile 手机号+验证码登录(无需密码)。
+func (s *Service) LoginByMobile(ctx context.Context, mobile, code, ip, ua string) (access, refresh string, err error) {
+	// 先校验验证码, 再查管理员(防枚举)
+	if err := s.verifyCode(ctx, mobile, sms.SceneLogin, code); err != nil {
+		return "", "", err
+	}
+	admin, err := s.repo.FindByMobile(ctx, mobile)
+	if err != nil {
+		return "", "", err
+	}
+	if admin == nil {
+		return "", "", errcode.ErrAdminNotFound
+	}
+	if admin.Status != domain.AdminStatusNormal {
+		s.recordLogin(ctx, admin.ID, admin.Username, ip, ua, false, "admin banned")
+		return "", "", errcode.ErrAdminNotFound
+	}
+	access, refresh, err = s.jwtMgr.Issue(admin.ID, "admin", admin.StoreID, admin.Username)
+	if err != nil {
+		return "", "", err
+	}
+	_ = s.repo.UpdateLastLogin(ctx, admin.ID)
+	s.recordLogin(ctx, admin.ID, admin.Username, ip, ua, true, "")
+	s.cachePerms(ctx, admin.ID)
+	return access, refresh, nil
+}
+
+// ResetPasswordByMobile 通过手机号+验证码重置密码(无需登录态)。
+func (s *Service) ResetPasswordByMobile(ctx context.Context, mobile, code, newPassword string) error {
+	if len(newPassword) < 6 {
+		return errcode.ErrParam
+	}
+	if err := s.verifyCode(ctx, mobile, sms.SceneReset, code); err != nil {
+		return err
+	}
+	admin, err := s.repo.FindByMobile(ctx, mobile)
+	if err != nil {
+		return err
+	}
+	if admin == nil {
+		return errcode.ErrAdminNotFound
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return s.repo.ResetPassword(ctx, admin.ID, string(hash))
 }
 
 // UpdateAdmin 更新管理员(姓名/状态/门店)并重新分配角色, 不允许禁用自己

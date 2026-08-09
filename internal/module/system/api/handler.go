@@ -7,6 +7,7 @@ import (
 	"hydrogen-drink/water-server/internal/module/system/service"
 	"hydrogen-drink/water-server/internal/pkg/errcode"
 	"hydrogen-drink/water-server/internal/pkg/response"
+	"hydrogen-drink/water-server/internal/pkg/sms"
 	"strconv"
 	"time"
 
@@ -52,16 +53,94 @@ func (h *Handler) Login(c *gin.Context) {
 type registerReq struct {
 	Username string `json:"username" binding:"required"`
 	Password string `json:"password" binding:"required"`
+	Mobile   string `json:"mobile" binding:"required"`
+	Code     string `json:"code" binding:"required"`
 }
 
-// Register 管理员自助注册(默认绑定平台运营角色), 无需登录态。
+// Register 管理员自助注册(默认绑定平台运营角色, 需手机号+验证码), 无需登录态。
 func (h *Handler) Register(c *gin.Context) {
 	var req registerReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Fail(c, errcode.ErrParam)
 		return
 	}
-	if err := h.svc.Register(c.Request.Context(), req.Username, req.Password); err != nil {
+	if err := h.svc.Register(c.Request.Context(), req.Username, req.Password, req.Mobile, req.Code); err != nil {
+		if ec, ok := err.(errcode.ErrCode); ok {
+			response.Fail(c, ec)
+			return
+		}
+		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
+		return
+	}
+	response.OK(c, nil)
+}
+
+type sendCodeReq struct {
+	Mobile string `json:"mobile" binding:"required"`
+	Scene  string `json:"scene" binding:"required"` // register | login | reset
+}
+
+// SendCode 发送短信验证码(无需登录态)。
+func (h *Handler) SendCode(c *gin.Context) {
+	var req sendCodeReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errcode.ErrParam)
+		return
+	}
+	scene := sms.Scene(req.Scene)
+	if err := h.svc.SendCode(c.Request.Context(), req.Mobile, scene); err != nil {
+		if ec, ok := err.(errcode.ErrCode); ok {
+			response.Fail(c, ec)
+			return
+		}
+		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
+		return
+	}
+	response.OK(c, nil)
+}
+
+type loginByMobileReq struct {
+	Mobile string `json:"mobile" binding:"required"`
+	Code   string `json:"code" binding:"required"`
+}
+
+// LoginByMobile 手机号+验证码登录, 校验通过后签发双 token。
+func (h *Handler) LoginByMobile(c *gin.Context) {
+	var req loginByMobileReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errcode.ErrParam)
+		return
+	}
+	access, refresh, err := h.svc.LoginByMobile(c.Request.Context(), req.Mobile, req.Code, c.ClientIP(), c.GetHeader("User-Agent"))
+	if err != nil {
+		if ec, ok := err.(errcode.ErrCode); ok {
+			response.Fail(c, ec)
+			return
+		}
+		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
+		return
+	}
+	response.OK(c, gin.H{
+		"access_token":  access,
+		"refresh_token": refresh,
+		"expires_in":    7200,
+	})
+}
+
+type resetPwdByMobileReq struct {
+	Mobile      string `json:"mobile" binding:"required"`
+	Code        string `json:"code" binding:"required"`
+	NewPassword string `json:"new_password" binding:"required"`
+}
+
+// ResetPasswordByMobile 通过手机号+验证码重置密码(无需登录态)。
+func (h *Handler) ResetPasswordByMobile(c *gin.Context) {
+	var req resetPwdByMobileReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errcode.ErrParam)
+		return
+	}
+	if err := h.svc.ResetPasswordByMobile(c.Request.Context(), req.Mobile, req.Code, req.NewPassword); err != nil {
 		if ec, ok := err.(errcode.ErrCode); ok {
 			response.Fail(c, ec)
 			return

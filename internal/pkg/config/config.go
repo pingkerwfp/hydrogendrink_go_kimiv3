@@ -10,13 +10,14 @@ import (
 
 // Config 应用全局配置聚合, 对应 YAML 顶层结构
 type Config struct {
-	App   AppConfig   `yaml:"app"`
-	MySQL MySQLConfig `yaml:"mysql"`
-	Redis RedisConfig `yaml:"redis"`
-	JWT   JWTConfig   `yaml:"jwt"`
-	MQTT  MQTTConfig  `yaml:"mqtt"`
+	App    AppConfig    `yaml:"app"`
+	MySQL  MySQLConfig  `yaml:"mysql"`
+	Redis  RedisConfig  `yaml:"redis"`
+	JWT    JWTConfig    `yaml:"jwt"`
+	MQTT   MQTTConfig   `yaml:"mqtt"`
 	Wechat WechatConfig `yaml:"wechat"`
-	Log   LogConfig   `yaml:"log"`
+	SMS    SMSConfig    `yaml:"sms"`
+	Log    LogConfig    `yaml:"log"`
 }
 
 // AppConfig 应用基础配置(名称/环境/端口)
@@ -52,10 +53,10 @@ type RedisConfig struct {
 
 // JWTConfig JWT 签发参数(密钥/Access 与 Refresh TTL/签发方)
 type JWTConfig struct {
-	Secret      string `yaml:"secret"`
-	AccessTTL   int    `yaml:"access_ttl"`
-	RefreshTTL  int    `yaml:"refresh_ttl"`
-	Issuer      string `yaml:"issuer"`
+	Secret     string `yaml:"secret"`
+	AccessTTL  int    `yaml:"access_ttl"`
+	RefreshTTL int    `yaml:"refresh_ttl"`
+	Issuer     string `yaml:"issuer"`
 }
 
 // MQTTConfig MQTT Broker 连接参数
@@ -68,18 +69,26 @@ type MQTTConfig struct {
 
 // WechatConfig 微信小程序 + 商户支付配置(含支付/退款回调地址)
 type WechatConfig struct {
-	Appid            string `yaml:"appid"`
-	Secret           string `yaml:"secret"`
-	MchID            string `yaml:"mch_id"`
-	MchKey           string `yaml:"mch_key"`
-	NotifyURL        string `yaml:"notify_url"`
-	RefundNotifyURL  string `yaml:"refund_notify_url"`
+	Appid           string `yaml:"appid"`
+	Secret          string `yaml:"secret"`
+	MchID           string `yaml:"mch_id"`
+	MchKey          string `yaml:"mch_key"`
+	NotifyURL       string `yaml:"notify_url"`
+	RefundNotifyURL string `yaml:"refund_notify_url"`
 }
 
 // LogConfig 日志配置(级别与目录)
 type LogConfig struct {
 	Level string `yaml:"level"`
 	Dir   string `yaml:"dir"`
+}
+
+// SMSConfig 短信验证码配置(provider=mock 时使用后门码, 不发真实短信)
+type SMSConfig struct {
+	Provider     string `yaml:"provider"`      // mock | aliyun | tencent
+	CodeTTL      int    `yaml:"code_ttl"`      // 验证码有效期(秒), 默认 300
+	SendInterval int    `yaml:"send_interval"` // 发送间隔(秒), 默认 60
+	MockCode     string `yaml:"mock_code"`     // 后门码, 默认 888888
 }
 
 // cfg 进程内全局配置单例, 由 Load 初始化

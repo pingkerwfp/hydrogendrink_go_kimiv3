@@ -40,3 +40,9 @@ wechat:
 log:
   level: info
   dir: ./logs
+
+sms:
+  provider: mock          # mock | aliyun | tencent (mock=后门码, 不发真实短信)
+  code_ttl: 300           # 验证码有效期(秒), 5分钟
+  send_interval: 60       # 同一手机号发送间隔(秒)
+  mock_code: "888888"     # 后门验证码(开发环境固定码)

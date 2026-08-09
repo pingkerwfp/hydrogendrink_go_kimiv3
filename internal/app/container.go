@@ -43,6 +43,7 @@ import (
 	"hydrogen-drink/water-server/internal/pkg/logger"
 	"hydrogen-drink/water-server/internal/pkg/pay"
 	"hydrogen-drink/water-server/internal/pkg/scheduler"
+	"hydrogen-drink/water-server/internal/pkg/sms"
 	"hydrogen-drink/water-server/internal/pkg/wechat"
 
 	"go.uber.org/zap"
@@ -165,7 +166,8 @@ func NewContainer(cfg *config.Config) (*Container, error) {
 
 	// system
 	sysRepo := sysrepo.NewAdminRepo(db.DB())
-	c.SysSvc = sysservice.New(sysRepo, c.JwtMgr)
+	smsSender := sms.NewMock()
+	c.SysSvc = sysservice.New(sysRepo, c.JwtMgr, smsSender, cfg.SMS)
 	c.SysH = sysapi.New(c.SysSvc)
 
 	// store

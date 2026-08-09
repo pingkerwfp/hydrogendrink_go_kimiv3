@@ -17,6 +17,7 @@ type AdminModel struct {
 	Username  string  `gorm:"size:32;uniqueIndex"`
 	Password  string  `gorm:"size:128;not null"`
 	RealName  string  `gorm:"size:32"`
+	Mobile    string  `gorm:"size:20;uniqueIndex"`
 	StoreID   *uint64 `gorm:"index"`
 	Status    int8    `gorm:"not null;default:1"`
 	LastLogin *time.Time
@@ -123,7 +124,7 @@ func (r *AdminRepo) FindByUsername(ctx context.Context, username string) (*domai
 	}
 	return &domain.Admin{
 		ID: m.ID, Username: m.Username, Password: m.Password, RealName: m.RealName,
-		StoreID: m.StoreID, Status: m.Status, LastLogin: m.LastLogin,
+		Mobile: m.Mobile, StoreID: m.StoreID, Status: m.Status, LastLogin: m.LastLogin,
 		CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
 	}, nil
 }
@@ -140,7 +141,24 @@ func (r *AdminRepo) FindByID(ctx context.Context, id uint64) (*domain.Admin, err
 	}
 	return &domain.Admin{
 		ID: m.ID, Username: m.Username, Password: m.Password, RealName: m.RealName,
-		StoreID: m.StoreID, Status: m.Status, LastLogin: m.LastLogin,
+		Mobile: m.Mobile, StoreID: m.StoreID, Status: m.Status, LastLogin: m.LastLogin,
+		CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
+	}, nil
+}
+
+// FindByMobile 按手机号查询管理员, 未找到返回 (nil, nil)。
+func (r *AdminRepo) FindByMobile(ctx context.Context, mobile string) (*domain.Admin, error) {
+	var m AdminModel
+	err := r.db.WithContext(ctx).Where("mobile = ?", mobile).First(&m).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &domain.Admin{
+		ID: m.ID, Username: m.Username, Password: m.Password, RealName: m.RealName,
+		Mobile: m.Mobile, StoreID: m.StoreID, Status: m.Status, LastLogin: m.LastLogin,
 		CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
 	}, nil
 }
@@ -170,7 +188,7 @@ func (r *AdminRepo) List(ctx context.Context, keyword string, page, size int) (i
 	for _, m := range ms {
 		out = append(out, &domain.Admin{
 			ID: m.ID, Username: m.Username, RealName: m.RealName,
-			StoreID: m.StoreID, Status: m.Status, LastLogin: m.LastLogin,
+			Mobile: m.Mobile, StoreID: m.StoreID, Status: m.Status, LastLogin: m.LastLogin,
 			CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
 		})
 	}
@@ -181,7 +199,7 @@ func (r *AdminRepo) List(ctx context.Context, keyword string, page, size int) (i
 func (r *AdminRepo) Create(ctx context.Context, admin *domain.Admin) error {
 	m := AdminModel{
 		Username: admin.Username, Password: admin.Password, RealName: admin.RealName,
-		StoreID: admin.StoreID, Status: admin.Status,
+		Mobile: admin.Mobile, StoreID: admin.StoreID, Status: admin.Status,
 	}
 	if err := r.db.WithContext(ctx).Create(&m).Error; err != nil {
 		return err

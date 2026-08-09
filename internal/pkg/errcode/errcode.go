@@ -57,6 +57,11 @@ const (
 	ErrAdminNotFound    ErrCode = 70001
 	ErrPasswordWrong    ErrCode = 70002
 	ErrPermissionDenied ErrCode = 70003
+	ErrMobileInvalid    ErrCode = 70004 // 手机号格式错误
+	ErrMobileExists     ErrCode = 70005 // 手机号已注册
+	ErrMobileNotFound   ErrCode = 70006 // 手机号未注册
+	ErrCodeNotFound     ErrCode = 70007 // 验证码不存在或已过期
+	ErrCodeWrong        ErrCode = 70008 // 验证码错误
 
 	// 商品 80xxx
 	ErrProductNotFound ErrCode = 80001
@@ -96,6 +101,11 @@ var msgMap = map[ErrCode]string{
 	ErrAdminNotFound:        "管理员不存在",
 	ErrPasswordWrong:        "账号或密码错误",
 	ErrPermissionDenied:     "无操作权限",
+	ErrMobileInvalid:        "手机号格式错误",
+	ErrMobileExists:         "手机号已注册",
+	ErrMobileNotFound:       "手机号未注册",
+	ErrCodeNotFound:         "验证码不存在或已过期",
+	ErrCodeWrong:            "验证码错误",
 	ErrProductNotFound:      "商品不存在",
 	ErrProductOffShelf:      "商品已下架或停售",
 }

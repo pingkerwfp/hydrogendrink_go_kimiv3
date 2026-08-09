@@ -4,8 +4,9 @@ package response
 import (
 	"net/http"
 
-	"github.com/gin-gonic/gin"
 	"hydrogen-drink/water-server/internal/pkg/errcode"
+
+	"github.com/gin-gonic/gin"
 )
 
 // Body 统一响应结构: code(业务码) + message + data + trace_id
@@ -42,9 +43,9 @@ func Fail(c *gin.Context, code errcode.ErrCode) {
 		httpStatus = http.StatusForbidden
 	case errcode.ErrNotFound:
 		httpStatus = http.StatusNotFound
-	case errcode.ErrConflict, errcode.ErrIdempotent:
+	case errcode.ErrConflict, errcode.ErrIdempotent, errcode.ErrMobileExists, errcode.ErrMobileNotFound:
 		httpStatus = http.StatusConflict
-	case errcode.ErrParam:
+	case errcode.ErrParam, errcode.ErrMobileInvalid, errcode.ErrCodeNotFound, errcode.ErrCodeWrong:
 		httpStatus = http.StatusBadRequest
 	case errcode.ErrTooMany:
 		httpStatus = http.StatusTooManyRequests

@@ -9,6 +9,7 @@ type Admin struct {
 	Username  string
 	Password  string // bcrypt
 	RealName  string
+	Mobile    string  // 手机号, 唯一, 允许空
 	StoreID   *uint64 // 数据范围: nil=全平台
 	Status    int8    // 1正常 0禁用
 	LastLogin *time.Time
