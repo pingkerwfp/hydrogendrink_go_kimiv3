@@ -47,6 +47,7 @@ func (c *Container) SetupRouter() *gin.Engine {
 	adminAuth := middleware.JWTAuth(c.JwtMgr, "admin")
 	admin := api.Group("/admin")
 	admin.POST("/auth/login", c.SysH.Login)
+	admin.POST("/auth/register", c.SysH.Register)
 	// 写操作审计中间件: 异步落 sys_op_log
 	adminAuthGroup := admin.Group("", adminAuth, middleware.AuditLog(NewOpRecorder(c.SysSvc)))
 	{

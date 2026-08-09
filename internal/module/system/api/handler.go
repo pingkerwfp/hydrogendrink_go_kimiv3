@@ -49,6 +49,29 @@ func (h *Handler) Login(c *gin.Context) {
 	})
 }
 
+type registerReq struct {
+	Username string `json:"username" binding:"required"`
+	Password string `json:"password" binding:"required"`
+}
+
+// Register 管理员自助注册(默认绑定平台运营角色), 无需登录态。
+func (h *Handler) Register(c *gin.Context) {
+	var req registerReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errcode.ErrParam)
+		return
+	}
+	if err := h.svc.Register(c.Request.Context(), req.Username, req.Password); err != nil {
+		if ec, ok := err.(errcode.ErrCode); ok {
+			response.Fail(c, ec)
+			return
+		}
+		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
+		return
+	}
+	response.OK(c, nil)
+}
+
 // Logout 退出登录, 将 access token 加入黑名单使其立即失效。
 func (h *Handler) Logout(c *gin.Context) {
 	token, _ := c.Get("access_token")

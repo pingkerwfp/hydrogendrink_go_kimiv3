@@ -370,6 +370,10 @@ INSERT INTO `sys_admin_role` (`admin_id`,`role_id`) VALUES (1,1);
 INSERT INTO `sys_role_permission` (`role_id`,`permission_id`)
 SELECT 1, id FROM `sys_permission`;
 
+-- 平台运营角色绑定权限(所有业务模块, 不含系统管理; 系统管理菜单编码=1000008000000)
+INSERT INTO `sys_role_permission` (`role_id`,`permission_id`)
+SELECT 2, id FROM `sys_permission` WHERE `code` < 1000008000000;
+
 -- 商品种子(标准定价, 次数消耗默认1次/杯)
 INSERT INTO `product` (`name`,`water_type`,`volume`,`price`,`times_cost`,`sort`,`created_at`,`updated_at`) VALUES
 ('热水500ml', 1, 500, 100, 1, 1, NOW(), NOW()),

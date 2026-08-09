@@ -184,6 +184,11 @@ func (s *Service) CreateAdmin(ctx context.Context, username, password, realName 
 	return s.repo.AssignRoles(ctx, admin.ID, roleIDs)
 }
 
+// Register 管理员自助注册(默认绑定平台运营角色 id=2, data_scope=1 全部)
+func (s *Service) Register(ctx context.Context, username, password string) error {
+	return s.CreateAdmin(ctx, username, password, "", nil, []uint64{2})
+}
+
 // UpdateAdmin 更新管理员(姓名/状态/门店)并重新分配角色, 不允许禁用自己
 func (s *Service) UpdateAdmin(ctx context.Context, operatorID, id uint64, realName string, status int8, storeID *uint64, roleIDs []uint64) error {
 	admin, err := s.repo.FindByID(ctx, id)
