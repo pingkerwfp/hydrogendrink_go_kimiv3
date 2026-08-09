@@ -3,6 +3,7 @@
 -- 特性: 服务端定价 + 双消费模式(金额/次数) + RBAC 权限种子
 CREATE DATABASE IF NOT EXISTS `water` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE `water`;
+SET NAMES utf8mb4;
 
 -- ========== 会员域 ==========
 CREATE TABLE `user_member` (

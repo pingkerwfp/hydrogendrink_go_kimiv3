@@ -47,4 +47,4 @@ docker-down:
 
 migrate-up:
 	@echo "执行 migrations (确保mysql已启动)"
-	mysql -h127.0.0.1 -P13306 -udev -pdev123 water < migrations/init.sql
+	mysql -h127.0.0.1 -P13306 -udev -pdev123 --default-character-set=utf8mb4 water < migrations/init.sql
