@@ -4,6 +4,8 @@ package service
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"hydrogen-drink/water-server/internal/eventbus"
@@ -13,7 +15,7 @@ import (
 	"hydrogen-drink/water-server/internal/pkg/errcode"
 )
 
-// 注: fmt/time 在心跳/状态逻辑中使用
+// 注: fmt/sort/strings/time 在心跳/状态/批量导入逻辑中使用
 
 const (
 	// onlineTTL 设备在线标记的 Redis 过期时间; 心跳 30s 续期, 略大于周期以容忍抖动
@@ -191,28 +193,73 @@ type BatchResult struct {
 	Items   []BatchItem `json:"items"`
 }
 
-// BatchCreate 批量创建设备, SN 已存在则跳过, 返回逐条结果。
-// 逐条调用 Create 落库, ErrConflict 视为"SN已存在"跳过, 其他错误也逐条记录, 不中断整体流程。
+// BatchSNConflictError 批量导入 SN 冲突错误(空/文件内重复/数据库已存在), 整体拒绝导入。
+// 携带可读详情(含 Excel 行号), 供 handler 层转成 ErrConflict 返回前端。
+type BatchSNConflictError struct{ Msg string }
+
+func (e *BatchSNConflictError) Error() string { return e.Msg }
+
+// BatchCreate 批量创建设备; 导入前预检任一 SN 为空、文件内重复或数据库已存在,
+// 有冲突则整体拒绝(不导入任何记录)并返回含行号的错误; 无冲突则逐条落库。
 func (s *Service) BatchCreate(ctx context.Context, devices []domain.Device) (*BatchResult, error) {
+	// 1. 预检: 收集 SN 与行号(Excel 1 为表头, 数据从第 2 行起), 检测空 SN 与文件内重复
+	snRows := make(map[string][]int)
+	var emptyRows []int
+	for i := range devices {
+		d := &devices[i]
+		row := i + 2
+		if d.SN == "" {
+			emptyRows = append(emptyRows, row)
+			continue
+		}
+		snRows[d.SN] = append(snRows[d.SN], row)
+	}
+	var dupRows []int
+	for _, rows := range snRows {
+		if len(rows) > 1 {
+			dupRows = append(dupRows, rows[1:]...) // 首次出现合法, 后续为重复
+		}
+	}
+	if len(emptyRows) > 0 || len(dupRows) > 0 {
+		sort.Ints(emptyRows)
+		sort.Ints(dupRows)
+		return nil, &BatchSNConflictError{Msg: buildConflictMsg(emptyRows, dupRows, nil)}
+	}
+
+	// 2. 预检: 批量查询数据库已存在的 SN(单条 IN 查询)
+	sns := make([]string, 0, len(snRows))
+	for sn := range snRows {
+		sns = append(sns, sn)
+	}
+	existSNs, err := s.repo.FindBySNs(ctx, sns)
+	if err != nil {
+		return nil, err
+	}
+	var existRows []int
+	if len(existSNs) > 0 {
+		existSet := make(map[string]struct{}, len(existSNs))
+		for _, sn := range existSNs {
+			existSet[sn] = struct{}{}
+		}
+		for sn, rows := range snRows {
+			if _, ok := existSet[sn]; ok {
+				existRows = append(existRows, rows...)
+			}
+		}
+		sort.Ints(existRows)
+	}
+	if len(existRows) > 0 {
+		return nil, &BatchSNConflictError{Msg: buildConflictMsg(nil, nil, existRows)}
+	}
+
+	// 3. 无冲突, 逐条落库
 	result := &BatchResult{Total: len(devices), Items: make([]BatchItem, 0, len(devices))}
 	for i := range devices {
 		d := &devices[i]
-		// Excel 行号: 1 为表头, 数据从第 2 行开始
 		item := BatchItem{Row: i + 2, SN: d.SN, Name: d.Name}
-		if d.SN == "" {
-			item.Status = "failed"
-			item.Reason = "SN不能为空"
-			result.Failed++
-			result.Items = append(result.Items, item)
-			continue
-		}
 		if err := s.Create(ctx, d); err != nil {
 			item.Status = "failed"
-			if ec, ok := err.(errcode.ErrCode); ok && ec == errcode.ErrConflict {
-				item.Reason = "SN已存在"
-			} else {
-				item.Reason = err.Error()
-			}
+			item.Reason = err.Error()
 			result.Failed++
 			result.Items = append(result.Items, item)
 			continue
@@ -222,6 +269,30 @@ func (s *Service) BatchCreate(ctx context.Context, devices []domain.Device) (*Ba
 		result.Items = append(result.Items, item)
 	}
 	return result, nil
+}
+
+// buildConflictMsg 拼接批量导入预检冲突提示(空 SN / 文件内重复 / 数据库已存在)。
+func buildConflictMsg(emptyRows, dupRows, existRows []int) string {
+	var parts []string
+	if len(emptyRows) > 0 {
+		parts = append(parts, fmt.Sprintf("第%s行SN不能为空", joinRows(emptyRows)))
+	}
+	if len(dupRows) > 0 {
+		parts = append(parts, fmt.Sprintf("第%s行SN在文件内重复", joinRows(dupRows)))
+	}
+	if len(existRows) > 0 {
+		parts = append(parts, fmt.Sprintf("第%s行SN已存在，请修改后重新导入", joinRows(existRows)))
+	}
+	return strings.Join(parts, "；")
+}
+
+// joinRows 将行号切片拼成顿号分隔字符串。
+func joinRows(rows []int) string {
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fmt.Sprintf("%d", r))
+	}
+	return strings.Join(out, "、")
 }
 
 // Update B端更新设备基础信息

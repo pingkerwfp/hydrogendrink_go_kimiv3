@@ -92,6 +92,17 @@ func (r *DeviceRepo) FindBySN(ctx context.Context, sn string) (*domain.Device, e
 	return &d, nil
 }
 
+// FindBySNs 批量按 SN 查询已存在的 SN 集合(用于批量导入冲突预检, 单条 IN 查询)。
+func (r *DeviceRepo) FindBySNs(ctx context.Context, sns []string) ([]string, error) {
+	if len(sns) == 0 {
+		return nil, nil
+	}
+	var exist []string
+	err := r.db.WithContext(ctx).Model(&DeviceModel{}).
+		Where("sn IN ?", sns).Pluck("sn", &exist).Error
+	return exist, err
+}
+
 // FindByID 按主键查询设备, 未找到返回 (nil, nil)。
 func (r *DeviceRepo) FindByID(ctx context.Context, id uint64) (*domain.Device, error) {
 	var m DeviceModel

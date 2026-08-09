@@ -2,6 +2,7 @@
 package api
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
@@ -284,7 +285,7 @@ func (h *Handler) DownloadTemplate(c *gin.Context) {
 	}
 }
 
-// BatchImport 上传 Excel 批量导入设备, SN 已存在则跳过, 返回逐条成功/失败明细。
+// BatchImport 上传 Excel 批量导入设备; 任一 SN 冲突(空/重复/已存在)则整体拒绝, 否则逐条落库返回明细。
 func (h *Handler) BatchImport(c *gin.Context) {
 	file, err := c.FormFile("file")
 	if err != nil {
@@ -335,7 +336,7 @@ func (h *Handler) BatchImport(c *gin.Context) {
 			d.Model = strings.TrimSpace(row[2])
 		}
 		if len(row) > 3 {
-			if v, err := strconv.ParseUint(strings.TrimSpace(row[3]), 10, 64); err == nil && v > 0 {
+			if v, perr := strconv.ParseUint(strings.TrimSpace(row[3]), 10, 64); perr == nil && v > 0 {
 				d.StoreID = &v
 			}
 		}
@@ -351,6 +352,11 @@ func (h *Handler) BatchImport(c *gin.Context) {
 
 	result, err := h.svc.BatchCreate(c.Request.Context(), devices)
 	if err != nil {
+		var conflictErr *service.BatchSNConflictError
+		if errors.As(err, &conflictErr) {
+			response.FailWithMsg(c, errcode.ErrConflict, conflictErr.Msg)
+			return
+		}
 		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
 		return
 	}
