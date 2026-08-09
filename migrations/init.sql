@@ -357,6 +357,7 @@ INSERT INTO `sys_permission` (`id`,`parent_id`,`code`,`name`,`type`,`level`,`pat
 (44,21, 1000008001003, '编辑管理员', 3, 5, ''),
 (45,21, 1000008001004, '重置密码',   3, 5, ''),
 (46,21, 1000008001005, '启停管理员', 3, 5, ''),
+(53,21, 1000008001006, '删除管理员', 3, 5, ''),
 -- 系统管理 → 角色管理
 (47,22, 1000008002001, '角色列表',   3, 5, ''),
 (48,22, 1000008002002, '新增角色',   3, 5, ''),
@@ -376,6 +377,13 @@ SELECT 1, id FROM `sys_permission`;
 -- 平台运营角色绑定权限(所有业务模块, 不含系统管理; 系统管理菜单编码=1000008000000)
 INSERT INTO `sys_role_permission` (`role_id`,`permission_id`)
 SELECT 2, id FROM `sys_permission` WHERE `code` < 1000008000000;
+
+-- 门店管理员角色绑定权限(本店业务全菜单: 会员/设备/订单/退款/商品/统计;
+-- 不含系统管理 1000008000000+ 与门店管理 1000005000000~1000005999999)
+INSERT INTO `sys_role_permission` (`role_id`,`permission_id`)
+SELECT 3, id FROM `sys_permission`
+WHERE `code` < 1000008000000
+  AND (`code` < 1000005000000 OR `code` >= 1000006000000);
 
 -- 商品种子(标准定价, 次数消耗默认1次/杯)
 INSERT INTO `product` (`name`,`water_type`,`volume`,`price`,`times_cost`,`sort`,`created_at`,`updated_at`) VALUES

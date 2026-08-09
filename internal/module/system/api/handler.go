@@ -373,6 +373,24 @@ func (h *Handler) AdminSetStatus(c *gin.Context) {
 	response.OK(c, nil)
 }
 
+// AdminDelete 删除管理员(不能删除自己, 也不能删除绑定超管角色的账号)
+func (h *Handler) AdminDelete(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		response.Fail(c, errcode.ErrParam)
+		return
+	}
+	if err := h.svc.DeleteAdmin(c.Request.Context(), middleware.UID(c), id); err != nil {
+		if ec, ok := err.(errcode.ErrCode); ok {
+			response.Fail(c, ec)
+			return
+		}
+		response.FailWithMsg(c, errcode.ErrInternal, err.Error())
+		return
+	}
+	response.OK(c, nil)
+}
+
 // RoleList 全部角色(新增/编辑管理员时分配角色下拉用)
 func (h *Handler) RoleList(c *gin.Context) {
 	roles, err := h.svc.ListRoles(c.Request.Context())

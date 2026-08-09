@@ -241,6 +241,16 @@ func (r *AdminRepo) AssignRoles(ctx context.Context, adminID uint64, roleIDs []u
 	})
 }
 
+// DeleteAdmin 删除管理员(事务内同时清理管理员-角色关联, 调用方需先做保护校验)。
+func (r *AdminRepo) DeleteAdmin(ctx context.Context, id uint64) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("admin_id = ?", id).Delete(&AdminRoleModel{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).Delete(&AdminModel{}).Error
+	})
+}
+
 // ListRoles 查询全部角色(分配角色下拉用)
 func (r *AdminRepo) ListRoles(ctx context.Context) ([]domain.Role, error) {
 	var ms []RoleModel

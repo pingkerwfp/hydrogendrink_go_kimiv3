@@ -115,6 +115,7 @@ func (c *Container) SetupRouter() *gin.Engine {
 		adminAuthGroup.PUT("/admins/:id", middleware.RequirePerm(domain.PermAdminMenu), c.SysH.AdminUpdate)
 		adminAuthGroup.POST("/admins/:id/reset_password", middleware.RequirePerm(domain.PermAdminMenu), c.SysH.AdminResetPassword)
 		adminAuthGroup.POST("/admins/:id/status", middleware.RequirePerm(domain.PermAdminMenu), c.SysH.AdminSetStatus)
+		adminAuthGroup.DELETE("/admins/:id", middleware.RequirePerm(domain.PermAdminMenu), c.SysH.AdminDelete)
 	}
 
 	// ===== 设备/支付回调(无需JWT, 自带签名校验) =====

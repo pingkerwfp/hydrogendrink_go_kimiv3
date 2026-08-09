@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -194,7 +195,9 @@ func (s *Service) CreateAdmin(ctx context.Context, username, password, realName 
 	return s.repo.AssignRoles(ctx, admin.ID, roleIDs)
 }
 
-// Register 管理员自助注册(默认绑定平台运营角色 id=2, 需手机号+验证码)。
+// Register 管理员自助注册(需手机号+验证码)。
+// 注册后默认禁用(Status=Banned)且不分配角色, 需超管在「管理员管理」审核:
+// 分配门店与角色(如 store_admin)并启用后, 该账号方可登录。
 func (s *Service) Register(ctx context.Context, username, password, mobile, code string) error {
 	if len(password) < 6 {
 		return errcode.ErrParam
@@ -222,19 +225,20 @@ func (s *Service) Register(ctx context.Context, username, password, mobile, code
 	if err := s.verifyCode(ctx, mobile, sms.SceneRegister, code); err != nil {
 		return err
 	}
-	// bcrypt 加密落库
+	// bcrypt 加密落库(默认禁用, 待审核)
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
 	admin := &domain.Admin{
 		Username: username, Password: string(hash), RealName: "",
-		Mobile: mobile, StoreID: nil, Status: domain.AdminStatusNormal,
+		Mobile: mobile, StoreID: nil, Status: domain.AdminStatusBanned,
 	}
 	if err := s.repo.Create(ctx, admin); err != nil {
 		return err
 	}
-	return s.repo.AssignRoles(ctx, admin.ID, []uint64{2})
+	// 待审核账号暂不分配角色, 由超管审核时分配门店与角色
+	return nil
 }
 
 // SendCode 发送短信验证码: 格式校验 → 场景约束 → 频率锁 → 生成码 → Redis 存储 → 发送。
@@ -441,6 +445,34 @@ func (s *Service) SetAdminStatus(ctx context.Context, operatorID, id uint64, sta
 	}
 	admin.Status = status
 	return s.repo.Update(ctx, admin)
+}
+
+// DeleteAdmin 删除管理员: 不允许删除自己, 也不允许删除绑定超管角色的账号(避免误删导致无人可管理系统)。
+// 删除后清理其权限缓存, 防止已签发的 token 在缓存过期前仍持有权限。
+func (s *Service) DeleteAdmin(ctx context.Context, operatorID, id uint64) error {
+	if id == operatorID {
+		return errcode.ErrParam
+	}
+	admin, err := s.repo.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if admin == nil {
+		return errcode.ErrAdminNotFound
+	}
+	// 保护超管角色账号
+	roleCodes, err := s.repo.RoleCodes(ctx, id)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(roleCodes, domain.RoleSuperAdmin) {
+		return errcode.ErrPermissionDenied
+	}
+	if err := s.repo.DeleteAdmin(ctx, id); err != nil {
+		return err
+	}
+	_ = cache.Del(ctx, fmt.Sprintf("perm:%d", id))
+	return nil
 }
 
 // ListRoles 全部角色(新增/编辑管理员时分配角色用)
